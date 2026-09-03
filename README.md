@@ -77,7 +77,7 @@ Both shims are kept intentionally thin.  All protocol logic lives in `j2534-core
 
 | Feature flag | Device | Transport | Protocols | Status |
 |---|---|---|---|---|
-| `device-tactrix` | Tactrix Openport 2.0 | USB bulk (libusb-1.0, cross-platform) | ISO9141, ISO14230, CAN, ISO15765 | Working — Honda K-line + CAN UDS flash verified end-to-end ([details](j2534-core/src/devices/tactrix/README.md)) |
+| `device-tactrix` | Tactrix Openport 2.0 | USB bulk (libusb-1.0, cross-platform) | ISO9141, ISO14230, CAN, ISO15765 | Working — Honda K-line, Honda CAN UDS, and D-PDU raw CAN sessions verified ([details](j2534-core/src/devices/tactrix/README.md)) |
 | `device-seeedstudio` | Seeed Studio USB-CAN Analyzer (and clones) | Serial / USB CDC | CAN (raw) | Working |
 | `device-ftdi-kline` | Generic FTDI USB-UART → K-line | Serial via `libftd2xx` | ISO9141, ISO14230 | Stub — opens the FTDI device, no protocol logic yet |
 | `device-nucleo-f446re` | ST Nucleo-F446RE dev board (STM32F446RE) | USB bulk (rusb) | CAN (planned) | `open()` only |
@@ -108,6 +108,7 @@ device (`WinUSB.sys`, `libusbK.sys`, `libusb0.sys`, or UsbDk).
 Verified workflows:
 - **Honda Keihin K-line (PGM-FI)** — full read session including custom-timing fast init, baud-rate switch sequence, and post-power-cycle re-init.
 - **Honda Keihin CAN UDS** — 2 MB ECU flash end-to-end (single-frame + multi-frame ISO-TP, 29-bit CAN IDs, `FLOW_CONTROL_FILTER`).
+- **D-PDU raw CAN diagnostic session** — Mercedes IC204 identification over protocol 5 with J2534 `LOOPBACK=1`.
 
 See [`j2534-core/src/devices/tactrix/README.md`](j2534-core/src/devices/tactrix/README.md)
 for a detailed implementation-status matrix (J2534 method coverage,
@@ -268,6 +269,11 @@ cargo build -p j2534-0404 --features device-nucleo-f446re --release
 cargo build -p j2534-0404 --features device-loopback
 ```
 
+Diagnostic logging is disabled by default because it can contain raw vehicle
+traffic, including security-access exchanges. For a local diagnostic build
+only, explicitly add the `diagnostic-logging` feature. Do not distribute builds
+created with that feature.
+
 ### 32-bit stdcall decoration note
 
 On 32-bit Windows the MSVC linker decorates stdcall exports as `_PassThruOpen@8` rather than `PassThruOpen`.  A `.def` file is needed to strip the decoration so the DLL loader finds the plain names expected by J2534 clients.  This is not yet wired up — the DLL exports will need a `VENDOR32.DEF` before being registered with real diagnostic software.
@@ -341,7 +347,7 @@ On 64-bit Windows, 32-bit diagnostic software reads from `HKLM\Software\WOW6432N
 | v05.00 API shim | Skeleton — all 20 functions exported, but most return canned errors; not yet wired to the `Device` trait |
 | `Device` trait | Complete |
 | `Transport` trait | Complete |
-| Tactrix Openport 2.0 | Working — Honda K-line PGM-FI and Honda CAN UDS verified end-to-end including 2 MB flash; see [tactrix README](j2534-core/src/devices/tactrix/README.md) |
+| Tactrix Openport 2.0 | Working — Honda K-line PGM-FI, Honda CAN UDS including 2 MB flash, and D-PDU raw CAN identification verified; see [tactrix README](j2534-core/src/devices/tactrix/README.md) |
 | Seeed Studio CAN analyzer | Working — raw CAN, software filters |
 | FTDI K-line adapter | Stub — `open()` and feature plumbing only; protocol layer unimplemented |
 | OPTA board (STM32G474) | `open()` connects via USB; channel ops stubbed pending firmware framing protocol |

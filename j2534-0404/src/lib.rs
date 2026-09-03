@@ -31,7 +31,7 @@ use j2534_core::types::{Filter, IoctlData, Msg, ProgrammingTarget};
 
 // ── Debug logging ─────────────────────────────────────────────────────────────
 
-#[cfg(windows)]
+#[cfg(all(feature = "diagnostic-logging", windows))]
 fn dbg(msg: &str) {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = std::ffi::OsStr::new(msg)
@@ -57,7 +57,7 @@ fn dbg(msg: &str) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "diagnostic-logging", not(windows)))]
 fn dbg(msg: &str) {
     // On Linux/macOS there's no OutputDebugString equivalent that diagnostic
     // hosts watch — append to a temp log file and stderr.  Errors silently ignored.
@@ -72,6 +72,10 @@ fn dbg(msg: &str) {
     }
     eprintln!("{msg}");
 }
+
+#[cfg(not(feature = "diagnostic-logging"))]
+#[inline(always)]
+fn dbg(_msg: &str) {}
 
 // ── Global device state ───────────────────────────────────────────────────────
 
@@ -385,7 +389,7 @@ pub extern "system" fn PassThruReadMsgs(
             dbg(&format!(
                 "[j2534] PassThruReadMsgs OK ch={ChannelID} n={n} timeout={Timeout} first=[{preview}]"
             ));
-            if n == 0 && Timeout == 0 {
+            if n == 0 {
                 ERR_BUFFER_EMPTY
             } else {
                 STATUS_NOERROR
@@ -763,8 +767,18 @@ pub extern "system" fn PassThruIoctl(
                 }
             };
             match result {
-                Ok(_) => STATUS_NOERROR,
-                Err(e) => map_err(e),
+                Ok(_) => {
+                    dbg(&format!(
+                        "[j2534] PassThruIoctl SET_CONFIG OK ch={ChannelID}"
+                    ));
+                    STATUS_NOERROR
+                }
+                Err(e) => {
+                    dbg(&format!(
+                        "[j2534] PassThruIoctl SET_CONFIG ERR ch={ChannelID} {e}"
+                    ));
+                    map_err(e)
+                }
             }
         }
 

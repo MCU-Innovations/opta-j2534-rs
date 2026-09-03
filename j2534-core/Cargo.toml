@@ -24,6 +24,10 @@ _transport-tcp    = []
 # a prebuilt libusb available.
 rusb-vendored = ["rusb/vendored"]
 
+# Opt-in diagnostic logging. This may include raw vehicle traffic and must not
+# be enabled in customer builds.
+diagnostic-logging = []
+
 [dependencies]
 rusb       = { version = "0.9", optional = true }
 serialport = { version = "4",   optional = true }

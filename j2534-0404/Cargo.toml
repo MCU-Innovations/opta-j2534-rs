@@ -14,6 +14,7 @@ device-seeedstudio    = ["j2534-core/device-seeedstudio"]
 device-ftdi-kline     = ["j2534-core/device-ftdi-kline"]
 device-tactrix        = ["j2534-core/device-tactrix"]
 rusb-vendored         = ["j2534-core/rusb-vendored"]
+diagnostic-logging    = ["j2534-core/diagnostic-logging"]
 
 [dependencies]
 j2534-core = { path = "../j2534-core" }

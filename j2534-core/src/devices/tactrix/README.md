@@ -24,9 +24,9 @@ capture against the official Tactrix DLL.
 | `close`                 | `hw`   | closes all open channels, then `atz` |
 | `connect`               | `hw`   | `ato<proto> <flags> <baud> 0`; auto-installs PASS-all filter on K-line |
 | `disconnect`            | `hw`   | `atc<ch>` |
-| `read_msgs`             | `hw`   | accumulates `NormalStart`+`Normal*`+`RxEnd` frames; strips Tactrix K-line timestamps; strips CAN-ID prefix on multi-frame CAN |
-| `write_msgs`            | `hw`   | `att<ch> <len> <txflags>`; auto-ORs `ISO15765_FRAME_PAD` on CAN |
-| `start_msg_filter`      | `hw`   | PASS / BLOCK / FLOW_CONTROL; validated against Honda K-line PASS-all and Subaru ISO15765 FC |
+| `read_msgs`             | `hw`   | polls bulk input in short slices; accumulates `NormalStart`+`Normal*`+`RxEnd` frames; strips Tactrix K-line timestamps; strips CAN-ID prefix on multi-frame CAN |
+| `write_msgs`            | `hw`   | `att<ch> <len> <txflags>`; uses Tactrix wire flag `0x40` for ISO15765 and for raw CAN only when J2534 `LOOPBACK=1` |
+| `start_msg_filter`      | `hw`   | PASS / BLOCK / FLOW_CONTROL; keeps `atf` CAN wire flags aligned with `write_msgs`; validated against Honda K-line PASS-all, Honda/Subaru ISO15765 FC, and D-PDU raw CAN |
 | `stop_msg_filter`       | `none` | Tactrix has no per-filter remove command; clear filters by reconnecting the channel |
 | `start_periodic_msg`    | `none` | no on-device periodic-message engine |
 | `stop_periodic_msg`     | `none` | (paired with above) |
@@ -51,10 +51,10 @@ capture against the official Tactrix DLL.
 | ID | Name | Status | Notes |
 |---|---|---|---|
 | 0x01 | `GET_CONFIG`           | `hw`   | reads from the per-channel config cache |
-| 0x02 | `SET_CONFIG`           | `hw`   | writes the cache **and** forwards each `(param, value)` to Tactrix as `ats<ch> <param> <value>` |
+| 0x02 | `SET_CONFIG`           | `hw`   | writes every param to the per-channel cache; forwards supported firmware-backed params to Tactrix as `ats<ch> <param> <value>` |
 | 0x03 | `READ_VBATT`           | `hw`   | `atr 16` → `arr 16 <millivolts>` |
 | 0x04 | `FIVE_BAUD_INIT`       | `none` | Tactrix wire command for 5-baud init is not publicly documented |
-| 0x05 | `FAST_INIT`            | `hw`   | accepts null/empty input (Honda PGM-FI style); re-applies every cached SET_CONFIG param immediately before issuing `aty` so the wakeup pulse always runs with the user's timing |
+| 0x05 | `FAST_INIT`            | `hw`   | accepts null/empty input (Honda PGM-FI style); re-applies supported cached SET_CONFIG params immediately before issuing `aty` so the wakeup pulse always runs with the user's timing |
 | 0x07 | `CLEAR_TX_BUFFER`      | `hw`   | no-op (Tactrix has no host-side TX queue) |
 | 0x08 | `CLEAR_RX_BUFFER`      | `hw`   | clears local `rx_buf` and best-effort drains the bulk-IN pipe |
 | 0x09 | `CLEAR_PERIODIC_MSGS`  | `hw`   | no-op (no periodic msgs implemented) |
@@ -67,7 +67,7 @@ capture against the official Tactrix DLL.
 |---|---|---|---|
 | 3 | ISO 9141   | `hw`   | Honda Keihin K-line (PGM-FI), 10400 baud, custom 70 ms / 200 ms init via `ats` TIDLE/TINIL |
 | 4 | ISO 14230  | `stub` | wire path identical to ISO 9141; no hardware test on KWP-2000 yet |
-| 5 | CAN        | `stub` | implementation shares the ISO15765 path; no hardware test on raw CAN yet |
+| 5 | CAN        | `hw`   | D-PDU raw CAN diagnostic session with Mercedes IC204 identification; J2534 `LOOPBACK=1` enables Tactrix CAN wire flag `0x40` for matching filters/writes |
 | 6 | ISO 15765  | `hw`   | Honda Keihin CAN UDS — round-trip + 2 MB flash, single- and multi-frame ISO-TP, 29-bit CAN IDs, `FLOW_CONTROL_FILTER` via `PassThruStartMsgFilter` |
 | 1 | J1850 VPW  | `none` | not exposed by the parser (`PROTO_*` byte set is `0x33..=0x36`) |
 | 2 | J1850 PWM  | `none` | (as above) |
@@ -118,10 +118,10 @@ The kind byte's low nibble holds J2534 RxStatus flags (`0x02 = START_OF_MESSAGE`
 
 ## Tests
 
-Unit tests live in [`protocol.rs`](protocol.rs).  Run with:
+Unit tests live in [`protocol.rs`](protocol.rs) and the Tactrix module.  Run with:
 
 ```powershell
-cargo test -p j2534-core --features device-tactrix --target x86_64-pc-windows-msvc --lib devices::tactrix::protocol
+cargo test -p j2534-core --features device-tactrix --target x86_64-pc-windows-msvc
 ```
 
 | Test | What it covers |
@@ -141,6 +141,9 @@ cargo test -p j2534-core --features device-tactrix --target x86_64-pc-windows-ms
 | `multiple_frames_back_to_back` | streaming parser advances correctly |
 | `pkt_kind_from_byte_matches_known_constants` | canonical kind mapping |
 | `pkt_kind_strips_start_of_message_and_tx_done_status_bits` | `0x42`/`0x12`/`0x18` normalize to `RxEnd`/`TxDone`; `0x44` and `0x46` stay `RxEndExtended` |
+| `iso15765_always_uses_can_wire_flags` | ISO15765 channels always use Tactrix CAN wire flag `0x40` |
+| `raw_can_uses_can_wire_flags_only_when_loopback_enabled` | raw CAN channels use `0x40` only when cached J2534 `LOOPBACK=1` |
+| `non_can_protocols_do_not_use_can_wire_flags` | K-line protocols do not inherit CAN wire-flag behavior |
 
 No automated integration tests against real hardware exist.  Items marked `hw` in the tables above have been verified manually against an Openport 2.0 driving a 2007 Honda CBR1000RR ECM (Keihin) — both K-line PGM-FI and CAN/ISO15765/UDS, including a 2 MB flash write end-to-end.
 
@@ -148,6 +151,6 @@ No automated integration tests against real hardware exist.  Items marked `hw` i
 
 - 5-baud init (`PassThruIoctl FIVE_BAUD_INIT`) — Tactrix wire command not publicly known.
 - `stop_msg_filter` — no per-filter remove command exposed by the parser; `atk` would be the candidate but is unverified.
-- ISO 14230 (KWP-2000) and raw CAN (J2534 protocol 5) — code paths exist but never exercised on hardware.
+- ISO 14230 (KWP-2000) — code path exists but has not been exercised on hardware.
 - v5.00 logical channels / `select` — return `NotSupported`.
 - `set_programming_voltage` — Openport 2.0 has no hardware support.
