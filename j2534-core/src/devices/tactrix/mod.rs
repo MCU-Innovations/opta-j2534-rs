@@ -99,6 +99,11 @@ mod imp {
 
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
     const READ_TIMEOUT: Duration = Duration::from_secs(1);
+    /// Five-baud init clocks the address byte out at 5 baud (~200 ms/bit, so
+    /// ~2 s for the address plus the ECU's response), which exceeds the 2 s
+    /// handshake default.  Use a more generous deadline for the whole
+    /// `atw` → `arw` exchange.
+    const FIVE_BAUD_TIMEOUT: Duration = Duration::from_secs(5);
     const RX_BUF_INITIAL: usize = 2048;
     const RX_CHUNK: usize = 512;
 
@@ -309,6 +314,31 @@ mod imp {
                     TactrixFrame::FastInitAck { channel, len } => return Ok((channel, len)),
                     TactrixFrame::Error { info } => {
                         self.last_error = format!("Tactrix rejected fast init (are {info})");
+                        return Err(DeviceError::Internal(self.last_error.clone()));
+                    }
+                    other => self.maybe_stash(other), // keep Data frames for read_msgs
+                }
+            }
+        }
+
+        fn wait_for_five_baud_ack(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<(u8, u8, u8), DeviceError> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(DeviceError::Transport(TransportError::Timeout));
+                }
+                match self.read_one_frame(remaining)? {
+                    TactrixFrame::FiveBaudAck {
+                        channel,
+                        key1,
+                        key2,
+                    } => return Ok((channel, key1, key2)),
+                    TactrixFrame::Error { info } => {
+                        self.last_error = format!("Tactrix rejected five-baud init (are {info})");
                         return Err(DeviceError::Internal(self.last_error.clone()));
                     }
                     other => self.maybe_stash(other), // keep Data frames for read_msgs
@@ -1025,10 +1055,28 @@ mod imp {
                     Ok(Some(IoctlData::Bytes(resp)))
                 }
                 IOCTL_FIVE_BAUD_INIT => {
-                    // dschultzca/j2534 doesn't implement 5-baud init either; the
-                    // Tactrix wire command for it is not publicly documented.
-                    self.last_error = "FIVE_BAUD_INIT is not implemented for Tactrix".into();
-                    Err(DeviceError::NotSupported)
+                    let wire = self.channel_mut(control_target)?.wire_id;
+
+                    // J2534 FIVE_BAUD_INIT takes a one-byte target address and
+                    // returns the ECU's two key bytes.
+                    let addr = match input {
+                        Some(IoctlData::Bytes(b)) if !b.is_empty() => b[0],
+                        _ => return Err(DeviceError::InvalidParam { param: 0, value: 0 }),
+                    };
+
+                    // `atw<channel> <address>\r\n` — Tactrix's five-baud init.
+                    // The address is a decimal argument with **no payload
+                    // byte**; the reply is `arw<channel> <key1> <key2>` with the
+                    // two key bytes in decimal.  (Contrast `aty` fast-init,
+                    // which does take a payload and replies `ary<channel> <len>`
+                    // + `len` raw bytes.)  Clocking the address out at 5 baud
+                    // takes ~2 s plus the ECU's response time, so use the
+                    // longer five-baud deadline.
+                    let cmd = format!("atw{} {}\r\n", wire, addr);
+                    self.send(cmd.as_bytes(), FIVE_BAUD_TIMEOUT)?;
+
+                    let (_ack_ch, key1, key2) = self.wait_for_five_baud_ack(FIVE_BAUD_TIMEOUT)?;
+                    Ok(Some(IoctlData::Bytes(vec![key1, key2])))
                 }
                 _ => {
                     self.last_error = format!("unhandled ioctl id {ioctl_id:#x}");
@@ -1108,6 +1156,11 @@ mod imp {
             TactrixFrame::FastInitAck { channel, len } => {
                 format!("FastInitAck(channel={channel} len={len})")
             }
+            TactrixFrame::FiveBaudAck {
+                channel,
+                key1,
+                key2,
+            } => format!("FiveBaudAck(channel={channel} key1={key1} key2={key2})"),
             TactrixFrame::AnalogReading { pin, millivolts } => {
                 format!("AnalogReading(pin={pin} mV={millivolts})")
             }
