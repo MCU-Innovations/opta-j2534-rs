@@ -36,6 +36,10 @@ pub enum TactrixFrame {
     /// that `len` raw bytes of the ECU's StartCommunication response are
     /// about to arrive on the bulk IN pipe (no `'a' 'r' <proto> …` framing).
     FastInitAck { channel: u8, len: u32 },
+    /// `arw<channel> <key1> <key2>\r\n` — ack for `atw` (K-line five-baud
+    /// init).  Carries the ECU's two key bytes in decimal (the `0x55` sync
+    /// byte is consumed by the firmware and not returned).
+    FiveBaudAck { channel: u8, key1: u8, key2: u8 },
     /// `arr <pin> <millivolts>\r\n` — response to `atr <pin>` (read analog
     /// input).  Used by `READ_VBATT` against J1962 pin 16.
     AnalogReading { pin: u8, millivolts: u32 },
@@ -129,6 +133,7 @@ pub fn parse_frame(raw: &[u8]) -> Result<(usize, TactrixFrame), ParseError> {
         b'e' => parse_ascii_error(raw),
         b'f' => parse_ascii_filter_ack(raw),
         b'y' => parse_ascii_fast_init_ack(raw),
+        b'w' => parse_ascii_five_baud_ack(raw),
         b'r' => parse_ascii_analog_reading(raw),
         b @ (PROTO_ISO9141 | PROTO_ISO14230 | PROTO_CAN | PROTO_ISO15765) => parse_binary(raw, b),
         other => Err(ParseError::UnknownDiscriminator(other)),
@@ -169,6 +174,31 @@ fn parse_ascii_fast_init_ack(raw: &[u8]) -> Result<(usize, TactrixFrame), ParseE
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
     Ok((lf + 1, TactrixFrame::FastInitAck { channel, len }))
+}
+
+fn parse_ascii_five_baud_ack(raw: &[u8]) -> Result<(usize, TactrixFrame), ParseError> {
+    let lf = raw
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or(ParseError::NeedMoreData)?;
+    let line = std::str::from_utf8(&raw[..lf]).map_err(|_| ParseError::InvalidUtf8)?;
+    let trimmed = line.trim_end_matches('\r').trim_end();
+    let body = trimmed.strip_prefix("arw").unwrap_or(trimmed);
+    // `arw<channel> <key1> <key2>` — channel digit immediately follows `arw`,
+    // then the two key bytes in decimal.  An optional trailing sequence
+    // number may be present; ignore it.
+    let mut chars = body.trim_start().split_ascii_whitespace();
+    let channel = chars.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+    let key1 = chars.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+    let key2 = chars.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+    Ok((
+        lf + 1,
+        TactrixFrame::FiveBaudAck {
+            channel,
+            key1,
+            key2,
+        },
+    ))
 }
 
 fn parse_ascii_error(raw: &[u8]) -> Result<(usize, TactrixFrame), ParseError> {
@@ -468,6 +498,41 @@ mod tests {
         let (consumed, frame) = parse_frame(raw).unwrap();
         assert_eq!(consumed, raw.len());
         assert_eq!(frame, TactrixFrame::FastInitAck { channel: 4, len: 7 });
+    }
+
+    #[test]
+    fn parses_five_baud_ack() {
+        // Response to a successful `atw3 0\r\n` on a live MUT-II ECU:
+        // `arw3 239 133` = keys EF 85 (the 0x55 sync byte is consumed by the
+        // firmware).
+        let raw = b"arw3 239 133\r\n";
+        let (consumed, frame) = parse_frame(raw).unwrap();
+        assert_eq!(consumed, raw.len());
+        assert_eq!(
+            frame,
+            TactrixFrame::FiveBaudAck {
+                channel: 3,
+                key1: 0xEF,
+                key2: 0x85,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_five_baud_ack_with_trailing_sequence() {
+        // Some tools append a sequence number: `arw3 239 133 6` — the trailing
+        // token must be ignored.
+        let raw = b"arw3 239 133 6\r\n";
+        let (consumed, frame) = parse_frame(raw).unwrap();
+        assert_eq!(consumed, raw.len());
+        assert_eq!(
+            frame,
+            TactrixFrame::FiveBaudAck {
+                channel: 3,
+                key1: 0xEF,
+                key2: 0x85,
+            }
+        );
     }
 
     #[test]
