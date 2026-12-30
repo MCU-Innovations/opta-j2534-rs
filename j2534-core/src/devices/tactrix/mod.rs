@@ -112,10 +112,17 @@ mod imp {
     const RX_STATUS_CAN_29BIT_ID: u32 = 1 << 8;
 
     const TX_FLAG_ISO15765_FRAME_PAD: u32 = 0x40;
+    const TX_FLAG_CAN_29BIT_ID: u32 = 0x100;
+
+    /// Upper bound for collecting already-received frames before a command.
+    const DRAIN_LIMIT: Duration = Duration::from_millis(50);
 
     // ── Backend handle ──────────────────────────────────────────────────────────
 
+    #[cfg(not(test))]
     use io::BulkIo;
+    #[cfg(test)]
+    use tests::FakeIo as BulkIo;
 
     /// J2534 device handle for a Tactrix Openport 2.0.
     pub struct TactrixDevice {
@@ -142,8 +149,8 @@ mod imp {
         /// Tactrix uses the protocol id as the channel marker on the wire
         /// (`att<N>`, `atf<N>`, `atc<N>`).
         wire_id: u8,
-        /// Server-side filter ids returned by `arf`.
-        filter_ids: Vec<u32>,
+        /// Caller-installed filters as `(host id, device id returned by arf)`.
+        filter_ids: Vec<(u32, u32)>,
         /// Stored config params for `GET_CONFIG` / `SET_CONFIG`.
         config: HashMap<u32, u32>,
     }
@@ -192,10 +199,12 @@ mod imp {
         }
 
         /// Pull bytes off the wire until [`parse_frame`] returns one whole frame,
-        /// honouring the supplied deadline.
+        /// honouring the supplied deadline.  USB is always polled at least once,
+        /// so a zero timeout means "whatever has already arrived".
         fn read_one_frame(&mut self, timeout: Duration) -> Result<TactrixFrame, DeviceError> {
             let deadline = Instant::now() + timeout;
             let mut tmp = [0u8; RX_CHUNK];
+            let mut polled = false;
             loop {
                 match parse_frame(&self.rx_buf) {
                     Ok((consumed, frame)) => {
@@ -216,9 +225,10 @@ mod imp {
                 }
 
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if polled && remaining.is_zero() {
                     return Err(DeviceError::Transport(TransportError::Timeout));
                 }
+                polled = true;
                 let io = self.io_mut()?;
                 let n = io.read_bulk(&mut tmp, remaining)?;
                 if n > 0 {
@@ -235,6 +245,47 @@ mod imp {
             if let TactrixFrame::Data { .. } = frame {
                 self.stashed_frames.push_back(frame);
             }
+        }
+
+        /// Next frame for `read_msgs`: stashed frames first, then USB.
+        /// `None` means nothing (more) arrived before the deadline.
+        fn next_rx_frame(
+            &mut self,
+            deadline: Instant,
+        ) -> Result<Option<TactrixFrame>, DeviceError> {
+            if let Some(f) = self.stashed_frames.pop_front() {
+                return Ok(Some(f));
+            }
+            match self.read_one_frame(deadline.saturating_duration_since(Instant::now())) {
+                Ok(f) => Ok(Some(f)),
+                Err(DeviceError::Transport(TransportError::Timeout)) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Collect everything the device has already sent.  Data frames are
+        /// stashed; acks of earlier `att` writes are consumed so they cannot be
+        /// mistaken for the reply to the next command.
+        fn drain_pending(&mut self) -> Result<(), DeviceError> {
+            let deadline = Instant::now() + DRAIN_LIMIT;
+            while Instant::now() < deadline {
+                match self.read_one_frame(Duration::ZERO) {
+                    Ok(f) => self.maybe_stash(f),
+                    Err(DeviceError::Transport(TransportError::Timeout)) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+
+        /// Remove one filter on the device (`atk<ch> <id>`).
+        fn remove_filter(&mut self, wire: u8, device_filter_id: u32) -> Result<(), DeviceError> {
+            self.drain_pending()?;
+            self.send(
+                format!("atk{wire} {device_filter_id}\r\n").as_bytes(),
+                HANDSHAKE_TIMEOUT,
+            )?;
+            self.wait_for_ack(HANDSHAKE_TIMEOUT).map(|_| ())
         }
 
         fn wait_for_ack(&mut self, timeout: Duration) -> Result<Option<u8>, DeviceError> {
@@ -453,10 +504,9 @@ mod imp {
                 atf.extend_from_slice(format!("atf{} 1 0 1\r\n", proto_digit).as_bytes());
                 atf.extend_from_slice(&[0x00, 0x00]);
                 self.send(&atf, HANDSHAKE_TIMEOUT)?;
-                let fid = self.wait_for_filter_ack(HANDSHAKE_TIMEOUT)?;
-                if let Some(ch) = self.channels.get_mut(&channel_id) {
-                    ch.filter_ids.push(fid);
-                }
+                // Not recorded in `filter_ids`: the caller did not install it, so
+                // CLEAR_MSG_FILTERS must leave it in place.
+                let _ = self.wait_for_filter_ack(HANDSHAKE_TIMEOUT)?;
             }
 
             Ok(channel_id)
@@ -483,25 +533,25 @@ mod imp {
 
             let mut msgs = Vec::with_capacity(count as usize);
             let total_deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            // Timeout 0 is a poll: an empty queue is BUFFER_EMPTY, not a timeout.
+            let nothing_received = || {
+                if timeout_ms == 0 {
+                    DeviceError::BufferEmpty
+                } else {
+                    DeviceError::Transport(TransportError::Timeout)
+                }
+            };
 
             while (msgs.len() as u32) < count {
                 // For raw CAN channels, return each wire frame as one J2534
                 // message so passive loggers see atomic 8-byte CAN frames
                 // instead of a transport-level reassembly stream.
                 if is_can_raw {
-                    let frame = match self.stashed_frames.pop_front() {
-                        Some(f) => f,
-                        None => {
-                            let remaining =
-                                total_deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
-                                if msgs.is_empty() {
-                                    return Err(DeviceError::Transport(TransportError::Timeout));
-                                }
-                                return Ok(msgs);
-                            }
-                            self.read_one_frame(remaining)?
+                    let Some(frame) = self.next_rx_frame(total_deadline)? else {
+                        if msgs.is_empty() {
+                            return Err(nothing_received());
                         }
+                        return Ok(msgs);
                     };
                     match frame {
                         TactrixFrame::Data {
@@ -552,26 +602,33 @@ mod imp {
                 let mut got_first_data = false;
                 let mut ts: u32 = 0;
                 let mut started = false;
+                let mut consumed: Vec<TactrixFrame> = Vec::new();
 
                 loop {
-                    let frame = match self.stashed_frames.pop_front() {
-                        Some(f) => f,
-                        None => {
-                            let remaining =
-                                total_deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
-                                if started && !acc.is_empty() {
-                                    // Partial — return what we have, like the reference does.
-                                    break;
-                                }
-                                if msgs.is_empty() {
-                                    return Err(DeviceError::Transport(TransportError::Timeout));
-                                }
-                                return Ok(msgs);
+                    let Some(frame) = self.next_rx_frame(total_deadline)? else {
+                        if timeout_ms == 0 {
+                            // Polling caller: keep an unfinished message for the
+                            // next poll instead of handing out a fragment.
+                            for f in consumed.into_iter().rev() {
+                                self.stashed_frames.push_front(f);
                             }
-                            self.read_one_frame(remaining)?
+                        } else if started && !acc.is_empty() {
+                            // Partial — return what we have, like the reference does.
+                            break;
                         }
+                        if msgs.is_empty() {
+                            return Err(nothing_received());
+                        }
+                        return Ok(msgs);
                     };
+                    if timeout_ms == 0
+                        && let TactrixFrame::Data {
+                            kind: PacketKind::Normal | PacketKind::NormalStart,
+                            ..
+                        } = &frame
+                    {
+                        consumed.push(frame.clone());
+                    }
                     match frame {
                         TactrixFrame::Data {
                             kind: PacketKind::NormalStart,
@@ -764,10 +821,12 @@ mod imp {
             // on ISO15765 (proto 6) filters.  On a raw CAN (proto 5) PASS/BLOCK
             // filter it makes the firmware expect ISO-TP padding and stop
             // forwarding ordinary CAN frames — breaking passive logging.
+            // Raw CAN filters do carry the caller's 29-bit flag, as in the reference
+            // driver: channels opened with CAN_ID_BOTH see both ID lengths.
             let tx_flags = if is_iso15765 {
-                TX_FLAG_ISO15765_FRAME_PAD as u8
+                TX_FLAG_ISO15765_FRAME_PAD
             } else {
-                0
+                filter.mask.tx_flags & TX_FLAG_CAN_29BIT_ID
             };
             let data_size = filter.mask.data.len();
             if data_size == 0 || data_size != filter.pattern.data.len() {
@@ -807,28 +866,32 @@ mod imp {
 
             self.send(&buf, HANDSHAKE_TIMEOUT)?;
             let fid = self.wait_for_filter_ack(HANDSHAKE_TIMEOUT)?;
-            if let Some(ch) = self.channels.get_mut(&channel_id) {
-                ch.filter_ids.push(fid);
-            }
             // Hand back a host-side id; Tactrix's own ack id is stored in the
-            // channel for cleanup.
+            // channel for removal.
             let our_id = self.next_filter_id.fetch_add(1, Ordering::Relaxed);
+            if let Some(ch) = self.channels.get_mut(&channel_id) {
+                ch.filter_ids.push((our_id, fid));
+            }
             Ok(our_id)
         }
 
-        fn stop_msg_filter(
-            &mut self,
-            _channel_id: u32,
-            _filter_id: u32,
-        ) -> Result<(), DeviceError> {
-            // Tactrix Openport 2.0's wire protocol does not expose a per-filter
-            // removal command (`atk` was added in later firmwares and is not
-            // universally available).  Callers should disconnect/reconnect the
-            // channel to clear filters.
-            self.last_error = "stop_msg_filter: not supported by Tactrix wire protocol; \
-            disconnect/reconnect the channel to clear filters"
-                .into();
-            Err(DeviceError::NotSupported)
+        fn stop_msg_filter(&mut self, channel_id: u32, filter_id: u32) -> Result<(), DeviceError> {
+            let ch = self.channel_mut(channel_id)?;
+            let wire = ch.wire_id;
+            let (_, device_id) = ch
+                .filter_ids
+                .iter()
+                .copied()
+                .find(|&(host, _)| host == filter_id)
+                .ok_or(DeviceError::InvalidParam {
+                    param: 0,
+                    value: filter_id,
+                })?;
+            self.remove_filter(wire, device_id)?;
+            self.channel_mut(channel_id)?
+                .filter_ids
+                .retain(|&(host, _)| host != filter_id);
+            Ok(())
         }
 
         fn set_programming_voltage(
@@ -937,28 +1000,32 @@ mod imp {
                     Ok(Some(IoctlData::Value(mv)))
                 }
                 IOCTL_CLEAR_RX_BUFFER => {
-                    self.rx_buf.clear();
-                    // Best-effort drain of kernel-side bytes.
-                    let mut tmp = [0u8; RX_CHUNK];
-                    if let Some(io) = self.io.as_mut() {
-                        while let Ok(n) = io.read_bulk(&mut tmp, Duration::from_millis(10)) {
-                            if n == 0 {
-                                break;
-                            }
-                        }
-                    }
+                    // Parse rather than discard raw bytes, so a frame that is
+                    // only half received cannot desync the parser.
+                    let marker = self.channel_mut(control_target)?.wire_id + b'0';
+                    self.drain_pending()?;
+                    self.stashed_frames.retain(|f| {
+                        !matches!(f, TactrixFrame::Data { protocol_byte, .. } if *protocol_byte == marker)
+                    });
                     Ok(None)
                 }
                 IOCTL_CLEAR_TX_BUFFER => Ok(None),
                 IOCTL_CLEAR_MSG_FILTERS => {
-                    // Best-effort — same caveat as stop_msg_filter; mark our local
-                    // filter list empty so the channel state stays coherent.
-                    if let Ok(ch) = self.channel_mut(control_target) {
-                        ch.filter_ids.clear();
+                    // The device only has 10 filter slots, so they must really be
+                    // freed or later `atf` commands fail with `are 12`.
+                    let ch = self.channel_mut(control_target)?;
+                    let wire = ch.wire_id;
+                    let mut result = Ok(None);
+                    for (host_id, device_id) in std::mem::take(&mut ch.filter_ids) {
+                        if let Err(e) = self.remove_filter(wire, device_id) {
+                            trace(&format!("removing filter {device_id} failed: {e}"));
+                            self.channel_mut(control_target)?
+                                .filter_ids
+                                .push((host_id, device_id));
+                            result = Err(e);
+                        }
                     }
-                    self.last_error =
-                        "CLEAR_MSG_FILTERS only clears host-side state on Tactrix".into();
-                    Ok(None)
+                    result
                 }
                 IOCTL_CLEAR_PERIODIC_MSGS => Ok(None),
                 IOCTL_FAST_INIT => {
@@ -1173,4 +1240,217 @@ mod imp {
 
     #[cfg(not(windows))]
     fn trace(_msg: &str) {}
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Firmware stand-in: 10 filter slots, one bulk read per queued chunk.
+        pub struct FakeIo {
+            rx: VecDeque<Vec<u8>>,
+            slots: [bool; 10],
+        }
+
+        impl FakeIo {
+            pub fn open(_vid: u16, _pid: u16, _timeout: Duration) -> Result<Self, TransportError> {
+                Ok(Self {
+                    rx: VecDeque::new(),
+                    slots: [false; 10],
+                })
+            }
+
+            pub fn write_bulk(&mut self, buf: &[u8], _: Duration) -> Result<usize, TransportError> {
+                let eol = buf.iter().position(|&b| b == b'\r').unwrap();
+                let cmd = std::str::from_utf8(&buf[..eol]).unwrap();
+                let reply = match &cmd[..3] {
+                    "ati" => "ari test\r\n".to_owned(),
+                    "atf" => match self.slots.iter().position(|used| !used) {
+                        Some(i) => {
+                            self.slots[i] = true;
+                            format!("arf{} {i} 0\r\n", &cmd[3..4])
+                        }
+                        None => "are 12\r\n".to_owned(),
+                    },
+                    "atk" => {
+                        let id: usize = cmd[5..].parse().unwrap();
+                        if std::mem::replace(&mut self.slots[id], false) {
+                            "aro\r\n".to_owned()
+                        } else {
+                            "are 22\r\n".to_owned()
+                        }
+                    }
+                    _ => "aro\r\n".to_owned(),
+                };
+                self.rx.push_back(reply.into_bytes());
+                Ok(buf.len())
+            }
+
+            pub fn read_bulk(
+                &mut self,
+                buf: &mut [u8],
+                _: Duration,
+            ) -> Result<usize, TransportError> {
+                let chunk = self.rx.pop_front().ok_or(TransportError::Timeout)?;
+                buf[..chunk.len()].copy_from_slice(&chunk);
+                Ok(chunk.len())
+            }
+        }
+
+        fn connected(protocol: u32) -> (TactrixDevice, u32) {
+            let mut dev = TactrixDevice::new();
+            dev.open(None).unwrap();
+            let ch = dev.connect(1, protocol, 0x800, 500_000).unwrap();
+            (dev, ch)
+        }
+
+        fn receive(dev: &mut TactrixDevice, bytes: &[u8]) {
+            dev.io.as_mut().unwrap().rx.push_back(bytes.to_vec());
+        }
+
+        fn used_slots(dev: &TactrixDevice) -> usize {
+            dev.io
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .filter(|s| **s)
+                .count()
+        }
+
+        fn msg(data: &[u8]) -> Msg {
+            Msg {
+                data: data.to_vec(),
+                ..Default::default()
+            }
+        }
+
+        fn pass_filter(id: [u8; 4]) -> Filter {
+            Filter {
+                filter_type: 1,
+                mask: msg(&[0, 0, 7, 0xFF]),
+                pattern: msg(&id),
+                flow_control: None,
+            }
+        }
+
+        /// CAN reply frame: 7E8 02 7E 00 (TesterPresent OK).
+        const CAN_REPLY: [u8; 21] = [
+            b'a', b'r', 0x35, 0x11, 0x00, 0x3C, 0x58, 0xFE, 0xB6, 0x00, 0x00, 0x07, 0xE8, 0x02,
+            0x7E, 0x00, 0x55, 0x55, 0x55, 0x55, 0x55,
+        ];
+
+        #[test]
+        fn zero_timeout_read_polls_usb() {
+            let (mut dev, ch) = connected(J2534_PROTO_CAN);
+            dev.write_msgs(ch, &[msg(&[0, 0, 7, 0xE0, 2, 0x3E, 0])], 0)
+                .unwrap();
+            receive(&mut dev, &CAN_REPLY);
+            let msgs = dev.read_msgs(ch, 1, 0).unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].data, CAN_REPLY[9..]);
+        }
+
+        #[test]
+        fn empty_poll_is_buffer_empty_and_empty_wait_is_timeout() {
+            for protocol in [J2534_PROTO_CAN, J2534_PROTO_ISO15765] {
+                let (mut dev, ch) = connected(protocol);
+                assert!(matches!(
+                    dev.read_msgs(ch, 1, 0),
+                    Err(DeviceError::BufferEmpty)
+                ));
+                assert!(matches!(
+                    dev.read_msgs(ch, 1, 5),
+                    Err(DeviceError::Transport(TransportError::Timeout))
+                ));
+            }
+        }
+
+        #[test]
+        fn received_messages_survive_a_timeout_before_count_is_reached() {
+            let (mut dev, ch) = connected(J2534_PROTO_CAN);
+            receive(&mut dev, &CAN_REPLY);
+            assert_eq!(dev.read_msgs(ch, 10, 5).unwrap().len(), 1);
+        }
+
+        /// Frame from issue #1: `RxEnd` arrives, the host asked for more than
+        /// one message, and the read must still deliver it.
+        #[test]
+        fn isotp_reply_is_delivered_when_fewer_messages_than_requested_arrive() {
+            let (mut dev, ch) = connected(J2534_PROTO_ISO15765);
+            let reply = [0x18, 0xDA, 0xF1, 0x10, 0x41, 0x00, 0x7D, 0x3E, 0xC0, 0x11];
+            let mut frame = vec![b'a', b'r', 0x36, 15, 0x40, 0, 0, 0, 1];
+            frame.extend_from_slice(&reply);
+            receive(&mut dev, &frame);
+            let msgs = dev.read_msgs(ch, 10, 20).unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].data, reply);
+        }
+        #[test]
+        fn polling_never_returns_a_partial_isotp_message() {
+            let (mut dev, ch) = connected(J2534_PROTO_ISO15765);
+            let part = |kind: u8, data: &[u8]| {
+                let mut f = vec![b'a', b'r', 0x36, (9 + data.len()) as u8, kind];
+                f.extend_from_slice(&[0, 0, 0, 1, 0, 0, 7, 0xE8]);
+                f.extend_from_slice(data);
+                f
+            };
+            receive(&mut dev, &part(0x00, &[0x62, 0xF1]));
+            assert!(matches!(
+                dev.read_msgs(ch, 1, 0),
+                Err(DeviceError::BufferEmpty)
+            ));
+            receive(&mut dev, &part(0x40, &[0x90, 0x41]));
+            let msgs = dev.read_msgs(ch, 1, 0).unwrap();
+            assert_eq!(msgs[0].data, [0, 0, 7, 0xE8, 0x62, 0xF1, 0x90, 0x41]);
+        }
+
+        #[test]
+        fn clearing_filters_frees_device_slots() {
+            let (mut dev, ch) = connected(J2534_PROTO_CAN);
+            // Hosts may clear and re-install their filters any number of times.
+            for _ in 0..20 {
+                dev.ioctl(ch, IOCTL_CLEAR_MSG_FILTERS, None).unwrap();
+                dev.start_msg_filter(ch, &pass_filter([0, 0, 7, 0xE8]))
+                    .unwrap();
+                dev.start_msg_filter(ch, &pass_filter([0; 4])).unwrap();
+                assert_eq!(used_slots(&dev), 2);
+            }
+        }
+
+        #[test]
+        fn stop_msg_filter_removes_only_that_filter() {
+            let (mut dev, ch) = connected(J2534_PROTO_CAN);
+            let a = dev.start_msg_filter(ch, &pass_filter([0; 4])).unwrap();
+            let b = dev.start_msg_filter(ch, &pass_filter([0; 4])).unwrap();
+            dev.stop_msg_filter(ch, b).unwrap();
+            assert_eq!(dev.io.as_ref().unwrap().slots[..2], [true, false]);
+            assert!(dev.stop_msg_filter(ch, b).is_err());
+            dev.stop_msg_filter(ch, a).unwrap();
+            assert_eq!(used_slots(&dev), 0);
+        }
+
+        #[test]
+        fn clearing_filters_keeps_received_data_and_kline_default_filter() {
+            let (mut dev, ch) = connected(J2534_PROTO_CAN);
+            dev.start_msg_filter(ch, &pass_filter([0; 4])).unwrap();
+            receive(&mut dev, &CAN_REPLY);
+            dev.ioctl(ch, IOCTL_CLEAR_MSG_FILTERS, None).unwrap();
+            assert_eq!(dev.read_msgs(ch, 1, 0).unwrap().len(), 1);
+
+            let (mut dev, ch) = connected(J2534_PROTO_ISO14230);
+            dev.ioctl(ch, IOCTL_CLEAR_MSG_FILTERS, None).unwrap();
+            assert_eq!(used_slots(&dev), 1);
+        }
+
+        #[test]
+        fn clear_rx_buffer_discards_pending_data() {
+            let (mut dev, ch) = connected(J2534_PROTO_CAN);
+            receive(&mut dev, &CAN_REPLY);
+            dev.ioctl(ch, IOCTL_CLEAR_RX_BUFFER, None).unwrap();
+            assert!(matches!(
+                dev.read_msgs(ch, 1, 0),
+                Err(DeviceError::BufferEmpty)
+            ));
+        }
+    }
 } // mod imp

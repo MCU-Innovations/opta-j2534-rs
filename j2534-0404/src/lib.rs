@@ -356,9 +356,15 @@ pub extern "system" fn PassThruReadMsgs(
     };
     match result {
         Err(e) => {
-            dbg(&format!(
-                "[j2534] PassThruReadMsgs ERR ch={ChannelID} timeout={Timeout} {e}"
-            ));
+            unsafe {
+                *pNumMsgs = 0;
+            }
+            // Hosts poll an empty queue hundreds of times per second.
+            if !matches!(e, DeviceError::BufferEmpty) {
+                dbg(&format!(
+                    "[j2534] PassThruReadMsgs ERR ch={ChannelID} timeout={Timeout} {e}"
+                ));
+            }
             map_err(e)
         }
         Ok(msgs) => {
@@ -689,12 +695,30 @@ pub extern "system" fn PassThruIoctl(
         "[j2534] PassThruIoctl ch={ChannelID} id=0x{IoctlID:02X}"
     ));
     match IoctlID {
-        // Buffer/filter clears — no persistent state to wipe at shim level.
-        CLEAR_RX_BUFFER
-        | CLEAR_TX_BUFFER
-        | CLEAR_PERIODIC_MSGS
-        | CLEAR_MSG_FILTERS
-        | CLEAR_FUNCT_MSG_LOOKUP_TABLE => STATUS_NOERROR,
+        CLEAR_RX_BUFFER | CLEAR_MSG_FILTERS => {
+            let result = {
+                let Ok(mut guard) = DEVICE.lock() else {
+                    return ERR_FAILED;
+                };
+                match guard.as_mut() {
+                    None => Err(DeviceError::NotConnected),
+                    Some(dev) => dev.ioctl(ChannelID, IoctlID, None),
+                }
+            };
+            match result {
+                // Devices without such state have nothing to clear.
+                Ok(_) | Err(DeviceError::NotSupported) => STATUS_NOERROR,
+                Err(e) => {
+                    dbg(&format!(
+                        "[j2534] PassThruIoctl ERR ch={ChannelID} id=0x{IoctlID:02X} {e}"
+                    ));
+                    map_err(e)
+                }
+            }
+        }
+
+        // No persistent state to wipe.
+        CLEAR_TX_BUFFER | CLEAR_PERIODIC_MSGS | CLEAR_FUNCT_MSG_LOOKUP_TABLE => STATUS_NOERROR,
 
         READ_VBATT => {
             if pOutput.is_null() {
