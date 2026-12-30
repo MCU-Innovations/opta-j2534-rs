@@ -12,6 +12,10 @@ use rusb::{DeviceHandle, GlobalContext};
 
 use crate::error::TransportError;
 
+/// libusb treats a timeout of 0 ms as "wait forever", and `rusb` truncates
+/// sub-millisecond durations to 0, so never pass less than this.
+const MIN_TIMEOUT: Duration = Duration::from_millis(1);
+
 pub struct BulkIo {
     handle: DeviceHandle<GlobalContext>,
     ep_in: u8,
@@ -52,6 +56,7 @@ impl BulkIo {
     }
 
     pub fn write_bulk(&mut self, buf: &[u8], timeout: Duration) -> Result<usize, TransportError> {
+        let timeout = timeout.max(MIN_TIMEOUT);
         loop {
             match self.handle.write_bulk(self.ep_out, buf, timeout) {
                 Err(rusb::Error::Interrupted) => continue,
@@ -66,6 +71,7 @@ impl BulkIo {
         buf: &mut [u8],
         timeout: Duration,
     ) -> Result<usize, TransportError> {
+        let timeout = timeout.max(MIN_TIMEOUT);
         loop {
             match self.handle.read_bulk(self.ep_in, buf, timeout) {
                 Err(rusb::Error::Interrupted) => continue,

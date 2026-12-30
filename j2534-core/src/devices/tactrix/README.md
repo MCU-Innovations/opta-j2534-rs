@@ -27,7 +27,7 @@ capture against the official Tactrix DLL.
 | `read_msgs`             | `hw`   | accumulates `NormalStart`+`Normal*`+`RxEnd` frames; strips Tactrix K-line timestamps; strips CAN-ID prefix on multi-frame CAN |
 | `write_msgs`            | `hw`   | `att<ch> <len> <txflags>`; auto-ORs `ISO15765_FRAME_PAD` on CAN |
 | `start_msg_filter`      | `hw`   | PASS / BLOCK / FLOW_CONTROL; validated against Honda K-line PASS-all and Subaru ISO15765 FC |
-| `stop_msg_filter`       | `none` | Tactrix has no per-filter remove command; clear filters by reconnecting the channel |
+| `stop_msg_filter`       | `unit` | `atk<ch> <filter_id>`; same command as `CLEAR_MSG_FILTERS` |
 | `start_periodic_msg`    | `none` | no on-device periodic-message engine |
 | `stop_periodic_msg`     | `none` | (paired with above) |
 | `set_programming_voltage` | `n/a` | Openport 2.0 has no programmable voltage pin |
@@ -56,9 +56,9 @@ capture against the official Tactrix DLL.
 | 0x04 | `FIVE_BAUD_INIT`       | `none` | Tactrix wire command for 5-baud init is not publicly documented |
 | 0x05 | `FAST_INIT`            | `hw`   | accepts null/empty input (Honda PGM-FI style); re-applies every cached SET_CONFIG param immediately before issuing `aty` so the wakeup pulse always runs with the user's timing |
 | 0x07 | `CLEAR_TX_BUFFER`      | `hw`   | no-op (Tactrix has no host-side TX queue) |
-| 0x08 | `CLEAR_RX_BUFFER`      | `hw`   | clears local `rx_buf` and best-effort drains the bulk-IN pipe |
+| 0x08 | `CLEAR_RX_BUFFER`      | `hw`   | drains the bulk-IN pipe and discards queued frames of the channel |
 | 0x09 | `CLEAR_PERIODIC_MSGS`  | `hw`   | no-op (no periodic msgs implemented) |
-| 0x0A | `CLEAR_MSG_FILTERS`    | `hw`   | clears local host-side filter list only |
+| 0x0A | `CLEAR_MSG_FILTERS`    | `hw`   | removes every caller-installed filter with `atk`; the K-line PASS-all filter from `connect` stays |
 | any other | (unhandled)       | `none` | returns `NotSupported`; the unknown id is recorded in `last_error` |
 
 ## Protocols
@@ -87,7 +87,7 @@ capture against the official Tactrix DLL.
 | `aty`  | `aty<ch> <len> 0\r\n<bytes>`                 | `hw` | `FAST_INIT` |
 | `atr`  | `atr <pin>\r\n`                              | `hw` | `READ_VBATT` (pin 16) |
 | `atl`  | `atl<ch>\r\n`                                | `none` | seen in official-DLL capture; purpose unconfirmed — not yet emitted |
-| `atk`  | `atk<ch> <filter_id>\r\n`                    | `none` | per-filter kill; not emitted (`stop_msg_filter` returns NotSupported) |
+| `atk`  | `atk<ch> <filter_id>\r\n`                    | `hw` | `stop_msg_filter`, `CLEAR_MSG_FILTERS`; the device has 10 filter slots |
 
 ## Tactrix wire frames (RX, device → host)
 
@@ -147,7 +147,6 @@ No automated integration tests against real hardware exist.  Items marked `hw` i
 ## Known gaps
 
 - 5-baud init (`PassThruIoctl FIVE_BAUD_INIT`) — Tactrix wire command not publicly known.
-- `stop_msg_filter` — no per-filter remove command exposed by the parser; `atk` would be the candidate but is unverified.
 - ISO 14230 (KWP-2000) and raw CAN (J2534 protocol 5) — code paths exist but never exercised on hardware.
 - v5.00 logical channels / `select` — return `NotSupported`.
 - `set_programming_voltage` — Openport 2.0 has no hardware support.

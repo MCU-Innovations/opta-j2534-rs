@@ -30,7 +30,7 @@ pub enum TactrixFrame {
     /// `are<details>\r\n` — error response.  Not fatal at the parser level;
     /// the handshake layer decides whether to abort.
     Error { info: String },
-    /// `arf<filter_id>\r\n` — ack for `atf` (start-msg-filter).
+    /// `arf<channel> <filter_id> <n>\r\n` — ack for `atf` (start-msg-filter).
     FilterAck { id: u32 },
     /// `ary<channel> <len>\r\n` — ack for `aty` (K-line fast init).  Announces
     /// that `len` raw bytes of the ECU's StartCommunication response are
@@ -194,7 +194,15 @@ fn parse_ascii_filter_ack(raw: &[u8]) -> Result<(usize, TactrixFrame), ParseErro
     let line = std::str::from_utf8(&raw[..lf]).map_err(|_| ParseError::InvalidUtf8)?;
     let trimmed = line.trim_end_matches('\r').trim_end();
     let body = trimmed.strip_prefix("arf").unwrap_or(trimmed).trim();
-    let id = body.parse::<u32>().unwrap_or(0);
+    // `arf<channel> <filter_id> <n>`: the id is the second field.  Fall back to
+    // the only field for a bare `arf<filter_id>`.
+    let mut parts = body.split_ascii_whitespace();
+    let first = parts.next();
+    let id = parts
+        .next()
+        .or(first)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
     Ok((lf + 1, TactrixFrame::FilterAck { id }))
 }
 
@@ -289,6 +297,16 @@ mod tests {
         let (consumed, frame) = parse_frame(raw).unwrap();
         assert_eq!(consumed, 6);
         assert_eq!(frame, TactrixFrame::Ack { channel: Some(3) });
+    }
+
+    #[test]
+    fn parses_filter_ack_id_from_second_field() {
+        // Captured from firmware 1.16.4819.
+        let (consumed, frame) = parse_frame(b"arf5 7 0\r\n").unwrap();
+        assert_eq!(consumed, 10);
+        assert_eq!(frame, TactrixFrame::FilterAck { id: 7 });
+        let (_, frame) = parse_frame(b"arf3\r\n").unwrap();
+        assert_eq!(frame, TactrixFrame::FilterAck { id: 3 });
     }
 
     #[test]
